@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 登录二维码渲染（终端 ANSI / 自包含 SVG / pair.html）。
  * ============================================================================
  * QR 编码器本身 vendor 自 MIT 的 qrcode-generator 1.4.4（`host/vendor/qrcode.cjs`，
@@ -167,7 +167,7 @@ function formatExpiresText(expiresAt) {
  */
 export function buildPairHtml(options = {}) {
   const {
-    accountLabel = 'DeepSeek 账号',
+    accountLabel = '鲸枢 设备',
     code = '',
     url = '',
     link = '',
@@ -192,9 +192,9 @@ export function buildPairHtml(options = {}) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- 每 30 秒自动刷新：登录码过期后 bridge 会自动续期，刷新即可看到新码 -->
+<!-- 每 30 秒自动刷新：配对码过期后 bridge 会自动续期，刷新即可看到新码 -->
 <meta http-equiv="refresh" content="30">
-<title>DeepSeek 远控台 扫码登录</title>
+<title>鲸枢 配对</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -207,8 +207,15 @@ export function buildPairHtml(options = {}) {
   h1 { font-size: 20px; margin: 0 0 4px; font-weight: 600; }
   .sub { color: #9aa4b2; font-size: 13px; margin: 0 0 20px; line-height: 1.6; }
   .account { font-size: 14px; color: #658eff; margin-bottom: 18px; word-break: break-all; }
-  .qr { background: #fff; border-radius: 16px; padding: 14px; width: max-content; margin: 0 auto 18px; }
-  .qr svg { display: block; width: min(76vw, 320px); height: auto; }
+  .qr { background: #fff; border-radius: 12px; padding: 10px; width: max-content; margin: 6px auto 10px; }
+  .qr svg { display: block; width: min(46vw, 180px); height: auto; }
+  .qr-title { text-align: center; color: #6b7480; font-size: 12px; margin: 16px 0 0; }
+  .copy {
+    display: block; width: 100%; margin: 0 0 14px; padding: 10px;
+    background: #2c2c2e; color: #658eff; border: 1px solid #3a3a3c; border-radius: 10px;
+    font-size: 13px; font-family: inherit; cursor: pointer;
+  }
+  .copy:active { background: #3a3a3c; }
   .qr-fallback { background: #2c2c2e; border-radius: 16px; padding: 16px; margin-bottom: 18px; line-height: 1.7; font-size: 13px; }
   .code {
     direction: ltr; text-align: center; font-family: Consolas, "Cascadia Mono", monospace;
@@ -226,21 +233,38 @@ export function buildPairHtml(options = {}) {
 </head>
 <body>
 <main>
-  <h1>DeepSeek 远控台 扫码登录</h1>
-  <p class="sub">电脑上的 DSH 已登录 DeepSeek 账号。用手机扫描下方二维码，即可把该手机加入同一账号（可多台设备）。</p>
+  <h1>鲸枢 配对</h1>
+  <p class="sub">在<b>另一台</b>手机打开「鲸枢」→ 设置 → 配对，填入下面的 6 位配对码；也可直接打开登录链接。这一步绑定的是设备令牌，与上游模型账号无关。</p>
   <div class="account">${safeAccount}</div>
-  ${qrBlock}
   <div class="code">${safeCode}</div>
-  <p class="expires">登录码 ${expiresText}，一次性使用</p>
+  <p class="expires">配对码 ${expiresText}，一次性使用</p>
+  <button class="copy" onclick="copyText('${safeCode}', this)">复制配对码</button>
+  <button class="copy" onclick="copyText('${safeLink}', this)">复制登录链接</button>
   <p class="link">登录链接<br><a href="${safeLink}">${safeLink}</a></p>
+  <p class="qr-title">不支持扫码的机型请直接用上面的配对码或链接；支持扫码时才用下方二维码</p>
+  ${qrBlock}
   <p class="link">桥接地址：<code>${safeUrl}</code></p>
   <div class="warn">
-    <b>请勿截图或分享本页面</b>：登录码等同于一次性密码，拿到它的人可以把设备加入你的账号。<br>
+    <b>请勿截图或分享本页面</b>：配对码等同于一次性密码，拿到它的人可以把设备加入你的账号。<br>
     安全提示：手机与电脑需在同一可信局域网；桥接为明文 HTTP（DSH 本身也不带 TLS）。<br>
     设备凭据只保存在手机上（Keystore），桥接只存 sha256 哈希；电脑端 <code>--reset</code> 可一键清空全部设备。
   </div>
   <p class="link">dsbot-bridge${version ? ' v' + escapeHtml(version) : ''}</p>
 </main>
+<script>
+function copyText(t, btn) {
+  const done = () => { const old = btn.textContent; btn.textContent = '已复制'; setTimeout(() => { btn.textContent = old; }, 1200); };
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = t; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) { }
+    ta.remove();
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(t).then(done).catch(fallback);
+  } else { fallback(); }
+}
+</script>
 </body>
 </html>
 `;

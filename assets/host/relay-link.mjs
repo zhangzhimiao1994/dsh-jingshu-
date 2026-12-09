@@ -371,6 +371,7 @@ export function createRelayLink(options) {
           ? (step === 0 ? 'host-key-mismatch' : 'device-key-mismatch')
           : 'decrypt-failed';
         try { audit(`tunnel-${reason}`, { decision: 'deny', detail: String(error?.message ?? error).slice(0, 120) }); } catch { /* 尽力 */ }
+        try { console.error(`[hs] step=${step} bytes=${data?.length ?? -1} reason=${reason} err=${String(error?.message ?? error)}`); } catch { /* 尽力 */ }
         kick(reason);
       }
     }

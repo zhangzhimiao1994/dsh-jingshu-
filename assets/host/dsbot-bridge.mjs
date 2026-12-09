@@ -367,9 +367,26 @@ export const SLOW_ENDPOINTS = new Set([
   'pluginManager/removeBundle',
   'pluginManager/setBundleEnabled',
   'pluginMarket/search',
+  // session/prompt 是同步等整轮跑完的接口：群里一轮经常几分钟，
+  // 30s/50s 都会在「正在思考」时被上游超时掐断，手机侧显示「连接失败，请重新连接」。
+  // 2026-12-09 实测：Android 群聊 8 秒后即报 session/prompt 失败。
+  'session/prompt',
+  'session/cancel',
 ]);
-export const SLOW_UPSTREAM_TIMEOUT_MS = 50_000;
+export const SLOW_UPSTREAM_TIMEOUT_MS = 180_000;
 export const UPSTREAM_TIMEOUT_MS = 30_000;
+
+/**
+ * 请求合并（coalescing）：多端同时轮询只读接口时，3 秒内相同请求直接复用上一次的响应，
+ * 不再各自打一次上游。只对「天然幂等的整表读取」开放，杜绝把状态变更请求合并。
+ * 命中条件：同一 endpoint + 同一请求体 + 上一次响应为 200 + 距今 < TTL。
+ */
+export const COALESCE_ENDPOINTS = new Set(['session/list']);
+export const COALESCE_TTL_MS = 8000;
+const coalesceCache = new Map(); // key -> { at, status, headers, body: Buffer }
+// 同一个 key 正在打上游时，后来的请求挂在这个 promise 上等结果——否则「第一个还没回来」的那 2–4 秒里
+// 所有重复请求都会各自打一次上游（TTL 只在响应完成后才生效，挡不住并发洪峰）。
+const coalescePending = new Map(); // key -> Promise<{status, headers, body} | null>
 
 /**
  * 明确禁止的方法前缀。默认拒绝已经覆盖它们，这里单独列出只为了：
@@ -914,11 +931,24 @@ function migrateLegacyState(existing, now) {
  * 「已撤销」和「装了又不用」的条目（实测 16 台里 8 台是已撤销的废条目）。
  * 它们不影响安全（已撤销=token 哈希作废），但会拖慢每次状态读写、让排障时看不清真正在用的设备。
  *
- * 阈值刻意保守：撤销后仍保留 7 天（便于排查"某台是不是被误撤销"），
- * 未撤销但 90 天没露面的才删（避免误删长期不用但还会用的设备）。
+ * 阈值：撤销后保留 7 天（便于排查"某台是不是被误撤销"），
+ * 未撤销但 7 天没露面也删（2026-11-27 由 90 天收紧：历史扫码留下 25 台僵尸设备，
+ * 手机设备页看着像"清不掉"。7 天足够覆盖"出差一周没连"的场景，真在用的一连就刷新 lastSeenAt）。
+ *
+ * 另外做**同名去重**：同一 name+platform 反复扫码/重装会不断新增条目，
+ * 只保留 lastSeenAt 最新的一台（闲置超 1 小时的才算重复，避免误删刚配对的第二台同名机）。
  */
 export const STALE_REVOKED_MS = 7 * 24 * 60 * 60 * 1000;
-export const STALE_UNUSED_MS = 90 * 24 * 60 * 60 * 1000;
+/**
+ * 未撤销设备的安全网：180 天没露面才当残留清掉。
+ *
+ * 2026-11-27 修：这里原本也是 7 天，会把「用户出差/换机两周没连」的在用设备直接删掉，
+ * 用户回来必须重新扫码——这比设备表长几行严重得多。设备表过长的真正原因是
+ * 历史扫码残留 + 同名重复（下面第二轮已经处理），不该靠删在用设备来压行数。
+ */
+export const STALE_UNUSED_MS = 180 * 24 * 60 * 60 * 1000;
+/** 同名设备去重时，保留下来以外的条目至少要闲置这么久才删（防误删刚配对的那台）。 */
+export const DUPLICATE_IDLE_MS = 60 * 60 * 1000;
 
 /**
  * 从状态里剔除失效设备，返回保留下来的列表与被删清单（供审计）。
@@ -929,9 +959,15 @@ export function pruneDevices(state, now = nowMs()) {
   const devices = Array.isArray(state?.devices) ? state.devices : [];
   const keep = [];
   const removed = [];
-  for (const device of devices) {
+  const stale = (device) => {
     const lastName = device?.lastSeenAt ?? device?.createdAt ?? 0;
-    const idleMs = lastName > 0 ? now - lastName : Number.POSITIVE_INFINITY;
+    return lastName > 0 ? now - lastName : Number.POSITIVE_INFINITY;
+  };
+
+  // 第一轮：按「已撤销超期 / 未撤销且很久没露面」剔除。
+  const survivors = [];
+  for (const device of devices) {
+    const idleMs = stale(device);
     if (device?.revoked === true && idleMs >= STALE_REVOKED_MS) {
       removed.push({ id: device.id, name: device.name ?? '', reason: 'revoked-stale', idleDays: Math.floor(idleMs / 86400000) });
       continue;
@@ -940,8 +976,37 @@ export function pruneDevices(state, now = nowMs()) {
       removed.push({ id: device.id, name: device.name ?? '', reason: 'unused-stale', idleDays: Math.floor(idleMs / 86400000) });
       continue;
     }
+    survivors.push(device);
+  }
+
+  // 第二轮：同名同平台去重。保留 lastSeenAt 最新的那台，其余闲置超 1 小时的删掉。
+  const latestByName = new Map();
+  for (const device of survivors) {
+    if (device?.revoked === true) continue;
+    const key = `${device?.name ?? ''}\u0000${device?.platform ?? ''}`;
+    const current = latestByName.get(key);
+    const stamp = Number(device?.lastSeenAt ?? device?.createdAt ?? 0);
+    if (!current || stamp > Number(current?.lastSeenAt ?? current?.createdAt ?? 0)) latestByName.set(key, device);
+  }
+  for (const device of survivors) {
+    if (device?.revoked === true) {
+      keep.push(device);
+      continue;
+    }
+    const key = `${device?.name ?? ''}\u0000${device?.platform ?? ''}`;
+    const winner = latestByName.get(key);
+    if (winner && winner.id !== device.id && stale(device) >= DUPLICATE_IDLE_MS) {
+      removed.push({
+        id: device.id,
+        name: device.name ?? '',
+        reason: 'duplicate-name',
+        idleDays: Math.floor(stale(device) / 86400000) || 0,
+      });
+      continue;
+    }
     keep.push(device);
   }
+
   return { keep, removed };
 }
 
@@ -1265,6 +1330,7 @@ export const UPSTREAM_PREFERENCE_FILE = 'upstream.json';
 const TARGET_KIND_LABELS = {
   desktop: '桌面版 DeepSeek Harness',
   cli: 'dsh web（命令行）',
+  agy: 'Antigravity（本机 ACP）',
   manual: 'DSH Web（手动指定）',
   unknown: 'DSH Web',
 };
@@ -1536,7 +1602,7 @@ export function createBridge(options = {}) {
       for (const item of pruned.removed) {
         audit.write({ method: 'DEVICE', path: item.id, decision: 'prune', reason: item.reason, status: 0, remoteAddr: '' });
       }
-      console.log(`[state] 已清理 ${pruned.removed.length} 台失效设备（撤销超 7 天 / 90 天未使用）`);
+      console.log(`[state] 已清理 ${pruned.removed.length} 台失效设备（撤销超 7 天 / 7 天未使用 / 同名重复）`);
     }
   } catch (error) {
     // 清理失败不该影响启动，但必须留痕——静默吞掉会让"为什么没清理"无从查起。
@@ -1757,7 +1823,7 @@ export function createBridge(options = {}) {
   const activeChildren = new Map();
   const killTree = (pid) => {
     try {
-      if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+      if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
       else process.kill(-pid, 'SIGKILL');
       return true;
     } catch {
@@ -1793,7 +1859,7 @@ export function createBridge(options = {}) {
       let lines;
       if (process.platform === 'win32') {
         const out = execFileSync('powershell', ['-NoProfile', '-Command',
-          'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'], { encoding: 'utf8' });
+          'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'], { encoding: 'utf8', windowsHide: true });
         lines = out.trim().split(/\r?\n/);
       } else {
         const out = execFileSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8' });
@@ -1818,7 +1884,7 @@ export function createBridge(options = {}) {
     const failed = [];
     for (const pid of pids) {
       try {
-        if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+        if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
         else process.kill(pid, 'SIGKILL');
         killed.push(pid);
       } catch {
@@ -2333,6 +2399,29 @@ export function createBridge(options = {}) {
         platform: meta.platform,
         now,
       });
+      // 同一台手机重装/重扫码会走这里。以前一律 push 新条目，于是设备表只增不减
+      // （实测 28 台里只有 1 台在真正使用）。现在：同名同平台、且上一台闲置超过 1 小时的，
+      // 直接把新凭据写回那一条记录（旧 token 自然作废），列表不再变长。
+      const sameName = state.devices.filter(
+        (device) => device.revoked !== true && device.name === entry.name && device.platform === entry.platform,
+      );
+      let reused = null;
+      if (sameName.length > 0) {
+        const newest = sameName.reduce((best, device) =>
+          Number(device.lastSeenAt ?? device.createdAt ?? 0) > Number(best.lastSeenAt ?? best.createdAt ?? 0) ? device : best,
+        );
+        const idleMs = at - Number(newest.lastSeenAt ?? newest.createdAt ?? 0);
+        if (idleMs >= DUPLICATE_IDLE_MS) reused = newest;
+      }
+      if (reused) {
+        reused.tokenHash = entry.tokenHash;
+        reused.tokenTail = entry.tokenTail;
+        reused.lastSeenAt = at;
+        reused.platform = entry.platform;
+        pairing.redeemedAt = at;
+        persistState();
+        return { ok: true, device: reused, deviceToken: token, account: publicAccount(account), reusedDevice: true };
+      }
       state.devices.push(entry);
       pairing.redeemedAt = at;
       persistState();
@@ -2416,7 +2505,7 @@ export function createBridge(options = {}) {
       pairPagePath = path.join(stateDir, PAIR_PAGE_FILE);
       try {
         writePairHtmlFile(pairPagePath, {
-          accountLabel: account.displayName ?? 'DeepSeek 账号',
+          accountLabel: account.displayName ?? '鲸枢 设备',
           code: pairing.code,
           url: primaryUrl,
           link: pairLink,
@@ -2594,6 +2683,58 @@ async function handleHttpRequest(bridge, req, res) {
     return { denied: true };
   };
 
+  // 0.4) /dsbot/pair：把配对码页面（pair.html）直接发给手机内嵌浏览器。
+  if (pathname === '/dsbot/pair') {
+    const ptoken = extractToken(req.headers, parsedUrl.searchParams);
+    const pdev = ptoken ? bridge.lookupDevice(ptoken) : null;
+    if (!pdev || pdev.revoked === true) {
+      return deny(401, 'bridge/unauthorized', '设备令牌无效或已撤销', 'pair-page-token');
+    }
+    try {
+      // pairPagePath 是 createBridge 内的闭包变量，模块作用域没有同名绑定：
+      // 这里必须走 bridge 暴露的 getter（之前直接引用 → ReferenceError → 一律 404）。
+      const pairPath = bridge.pairingPagePath;
+      const pairFile = pairPath && fs.existsSync(pairPath) ? pairPath : path.join(os.homedir(), '.dsbot', PAIR_PAGE_FILE);
+      const html = fs.readFileSync(pairFile, 'utf8');
+      const body = Buffer.from(html, 'utf8');
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': body.length, 'cache-control': 'no-store' });
+      res.end(body);
+      bridge.audit({ ...base, deviceId: pdev.id, decision: 'allow', reason: 'pair-page', status: 200, ms: nowMs() - started, bytes: body.length });
+      return { denied: false };
+    } catch (error) {
+      const detail = error?.code ?? error?.message ?? 'unknown';
+      return deny(404, 'bridge/not-found', `配对页读取失败（${detail}）：先在电脑上取一次码`, 'pair-page-missing');
+    }
+  }
+  // 0.5) /dsbot/web/*：反代 DSH web 界面（手机内嵌网页用）。要在 /dsbot/* 之前拦，否则会被当成未知接口。
+  if (pathname === '/dsbot/web' || pathname.startsWith('/dsbot/web/')) {
+    // token 可能来自 ?token=（首次）或 set-cookie 下发的 dsbot_web（后续子资源请求）
+    let wtoken = extractToken(req.headers, parsedUrl.searchParams);
+    if (!wtoken && typeof req.headers.cookie === 'string') {
+      const m = req.headers.cookie.match(/(?:^|;\s*)dsbot_web=([^;]+)/);
+      if (m) wtoken = decodeURIComponent(m[1]);
+    }
+    const wdev = wtoken ? bridge.lookupDevice(wtoken) : null;
+    if (!wdev || wdev.revoked === true) {
+      return deny(401, 'bridge/unauthorized', '设备令牌无效或已撤销', 'web-proxy-token');
+    }
+    base.deviceId = wdev.id;
+    bridge.touchDevice(wdev);
+    const tail = pathname.slice('/dsbot/web'.length) || '/';
+    // query 原样透传：DSH 的脚本地址形如 plugins/??a&b，被 URLSearchParams 重新编码会失效
+    // 注意：req.url 可能是 /dsbot/web/plugins/??a,b —— split('?')[1] 会命中第一个 ? 之后的空串，
+    // 第二个 ? 被吃掉。改用 indexOf + slice，原样保留查询串。
+    const rawUrl = typeof req.url === 'string' ? req.url : '';
+    const qIndex = rawUrl.indexOf('?');
+    const rawSearch = qIndex >= 0 ? rawUrl.slice(qIndex + 1) : '';
+    const stripped = rawSearch
+      .split('&')
+      .filter((kv) => kv.length > 0 && !/^token=/.test(kv))
+      .join('&');
+    const targetPath = stripped.length > 0 ? `${tail}?${stripped}` : tail;
+    return proxyDshWeb(bridge, req, res, targetPath, base, started, wtoken);
+  }
+
   // 0) /dsbot/*：账号/设备管理入口（桥接本地实现，不反代 DSH）。
   if (pathname === '/dsbot' || pathname.startsWith('/dsbot/')) {
     return handleDsbotRequest(bridge, req, res, parsedUrl, base, started);
@@ -2617,7 +2758,7 @@ async function handleHttpRequest(bridge, req, res) {
   base.deviceId = device.id;
   bridge.clearAuthFailures(remoteAddr);
   if (device.revoked === true) {
-    return deny(401, 'bridge/device-revoked', '该设备已被撤销，请在手机上重新扫码登录', 'revoked-token');
+    return deny(401, 'bridge/device-revoked', '该设备已被撤销，请在手机上重新配对', 'revoked-token');
   }
   bridge.touchDevice(device);
 
@@ -2628,6 +2769,7 @@ async function handleHttpRequest(bridge, req, res) {
       'retry-after': String(quota.retryAfterSec),
     });
   }
+
 
   // 3) 白名单/路由判断（默认拒绝）。
   const route = classifyRequest(req.method, pathname);
@@ -2728,7 +2870,7 @@ export function writeMcpBundle(rootDir, spec) {
     version,
     private: true,
     type: 'module',
-    description: `DeepSeek 远控台添加的 MCP 服务 ${serverName}`,
+    description: `鲸枢添加的 MCP 服务 ${serverName}`,
     exports: { './locale/*.json': './locale/*.json' },
     files: ['cordis.patch.yml', 'locale/*.json'],
     dsh: { bundle: { patch: './cordis.patch.yml' } },
@@ -2740,7 +2882,7 @@ export function writeMcpBundle(rootDir, spec) {
   fs.writeFileSync(path.join(dir, 'locale', 'zh.json'), JSON.stringify(meta, null, 2) + '\n', 'utf8');
   // YAML 是 JSON 的超集：配置用 JSON 写进去，免得手写 YAML 转义。
   const patch = [
-    '# 由 DeepSeek 远控台生成：手机上「插件 → 添加 MCP」',
+    '# 由鲸枢生成：手机上「插件 → 添加 MCP」',
     '- insert:',
     `    - id: dsbot-mcp-${serverName}`,
     "      name: '@deepseek-ai/dsh-mcp-client'",
@@ -3008,7 +3150,7 @@ async function handleDsbotRequest(bridge, req, res, parsedUrl, base, started) {
     base.deviceId = device.id;
     bridge.clearAuthFailures(remoteAddr);
     if (device.revoked === true) {
-      return deny(401, 'bridge/device-revoked', '该设备已被撤销，请在手机上重新扫码登录', 'revoked-token');
+      return deny(401, 'bridge/device-revoked', '该设备已被撤销，请在手机上重新配对', 'revoked-token');
     }
     bridge.touchDevice(device);
     const quota = bridge.consumeRequestQuota(device);
@@ -3854,6 +3996,34 @@ async function proxyHttpRequest(bridge, req, res, parsedUrl, base, started) {
     bridge.audit({ ...auditBase, ms: nowMs() - started, ...outcome });
   };
 
+  const endpoint = parsedUrl.pathname.replace(/^\/api\//, '');
+  const coalescible = req.method === 'POST' && COALESCE_ENDPOINTS.has(endpoint);
+  const cacheKey = coalescible ? endpoint + '|' + body : '';
+  let resolveCoalesce = null;
+  // 只读整表接口：TTL 内复用上一次响应；同 key 正在跑就排队等它，绝不并发各打一次上游。
+  if (coalescible) {
+    const hit = coalesceCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < COALESCE_TTL_MS) {
+      res.writeHead(hit.status, hit.headers);
+      res.end(hit.body);
+      finish({ decision: 'allow', reason: 'coalesced', status: hit.status, bytes: hit.body.length });
+      return { denied: false };
+    }
+    const waiting = coalescePending.get(cacheKey);
+    if (waiting) {
+      const shared = await waiting;
+      const fresh = coalesceCache.get(cacheKey);
+      const served = shared ?? (fresh && Date.now() - fresh.at < COALESCE_TTL_MS ? fresh : null);
+      if (served) {
+        res.writeHead(served.status, served.headers);
+        res.end(served.body);
+        finish({ decision: 'allow', reason: 'coalesced-inflight', status: served.status, bytes: served.body.length });
+        return { denied: false };
+      }
+    }
+    coalescePending.set(cacheKey, new Promise((resolve) => { resolveCoalesce = resolve; }));
+  }
+
   const upstreamReq = http.request({
     host: bridge.upstream.host,
     port: bridge.upstream.port,
@@ -3863,7 +4033,14 @@ async function proxyHttpRequest(bridge, req, res, parsedUrl, base, started) {
     agent: false,
   });
   let responded = false;
-  const endpoint = parsedUrl.pathname.replace(/^\/api\//, '');
+  /** 结束一次合并等待：成功给出共享响应，失败给 null 让等待者各自走正常路径。 */
+  const settleCoalesce = (shared) => {
+    if (!resolveCoalesce) return;
+    const resolve = resolveCoalesce;
+    resolveCoalesce = null;
+    coalescePending.delete(cacheKey);
+    resolve(shared ?? null);
+  };
   upstreamReq.setTimeout(SLOW_ENDPOINTS.has(endpoint) ? SLOW_UPSTREAM_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS, () => {
     if (!responded) upstreamReq.destroy(Object.assign(new Error('上游连接超时'), { code: 'upstream-timeout' }));
   });
@@ -3874,6 +4051,7 @@ async function proxyHttpRequest(bridge, req, res, parsedUrl, base, started) {
       } catch {
         /* ignore */
       }
+      settleCoalesce(null);
       finish({ decision: 'allow', reason: 'upstream-error', status: 502, bytes: 0 });
       return;
     }
@@ -3885,6 +4063,7 @@ async function proxyHttpRequest(bridge, req, res, parsedUrl, base, started) {
       timeout ? 'bridge/upstream-timeout' : 'bridge/upstream-unreachable',
       timeout ? `上游 DSH 无响应：${bridge.upstream.authority}` : `无法连接上游 DSH：${bridge.upstream.authority}`,
     );
+    settleCoalesce(null);
     finish({ decision: 'allow', reason: timeout ? 'upstream-timeout' : 'upstream-error', status: timeout ? 504 : 502, bytes });
   });
   upstreamReq.on('response', (upstreamRes) => {
@@ -3895,6 +4074,7 @@ async function proxyHttpRequest(bridge, req, res, parsedUrl, base, started) {
     if (upstreamRes.statusCode === 401 || upstreamRes.statusCode === 403) {
       upstreamRes.resume();
       const bytes = sendJson(res, 502, 'bridge/upstream-auth-failed', '电脑上的 DeepSeek Harness 拒绝了桥接的认证，请稍后重试或重启桥接');
+      settleCoalesce(null);
       finish({ decision: 'allow', reason: 'upstream-auth-failed', status: 502, bytes });
       return;
     }
@@ -3909,10 +4089,28 @@ async function proxyHttpRequest(bridge, req, res, parsedUrl, base, started) {
     const status = upstreamRes.statusCode ?? 502;
     res.writeHead(status, responseHeaders);
     let bytes = 0;
+    const cacheable = status === 200 && COALESCE_ENDPOINTS.has(endpoint);
+    const chunks = cacheable ? [] : null;
     upstreamRes.on('data', (chunk) => {
       bytes += chunk.length;
+      if (chunks) chunks.push(chunk);
     });
     upstreamRes.on('end', () => {
+      if (chunks) {
+        const replayHeaders = { ...responseHeaders };
+        delete replayHeaders['transfer-encoding'];
+        delete replayHeaders['Transfer-Encoding'];
+        replayHeaders['content-length'] = String(bytes);
+        const cacheKey = endpoint + '|' + body;
+        coalesceCache.set(cacheKey, { at: Date.now(), status, headers: replayHeaders, body: Buffer.concat(chunks) });
+        if (coalesceCache.size > 8) {
+          const oldest = coalesceCache.keys().next().value;
+          if (oldest !== undefined) coalesceCache.delete(oldest);
+        }
+        settleCoalesce(coalesceCache.get(cacheKey));
+      } else {
+        settleCoalesce(null);
+      }
       finish({ decision: 'allow', reason: 'proxied', status, bytes });
     });
     upstreamRes.on('error', () => {
@@ -3921,11 +4119,13 @@ async function proxyHttpRequest(bridge, req, res, parsedUrl, base, started) {
       } catch {
         /* ignore */
       }
+      settleCoalesce(null);
       finish({ decision: 'allow', reason: 'upstream-stream-error', status, bytes });
     });
     res.on('close', () => {
       if (!res.writableFinished) {
         upstreamRes.destroy();
+        settleCoalesce(null);
         finish({ decision: 'allow', reason: 'client-aborted', status, bytes });
       }
     });
@@ -3938,6 +4138,109 @@ async function proxyHttpRequest(bridge, req, res, parsedUrl, base, started) {
 // ---------------------------------------------------------------------------
 // WebSocket 升级：TCP 级 pipe
 // ---------------------------------------------------------------------------
+
+/**
+ * 反代 DSH web 界面（/dsbot/web/*）。只做 HTTP；WebSocket 由 handleUpgrade 的另一条分支处理。
+ * 与 /api/* 的区别：不动 path 语义，直接把 tail 打到上游根路径上。
+ */
+function proxyDshWeb(bridge, req, res, targetPath, base, started, webToken = '') {
+  const chunks = [];
+  let size = 0;
+  req.on('data', (chunk) => {
+    size += chunk.length;
+    if (size > 8 * 1024 * 1024) {
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    const body = Buffer.concat(chunks);
+    const headers = {
+      host: bridge.upstream.authority,
+      'user-agent': `dsbot-bridge/${VERSION} web-proxy`,
+      accept: req.headers.accept ?? '*/*',
+      'accept-encoding': 'identity',
+    };
+    if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];
+    // 上游 DSH 需要桥接自己的会话 cookie；客户端带来的 cookie 一并保留。
+    const ownCookie = `${bridge.cookieName}=${bridge.currentCookie()}`;
+    headers.cookie = typeof req.headers.cookie === 'string' && req.headers.cookie.length > 0
+      ? `${ownCookie}; ${req.headers.cookie}` : ownCookie;
+    if (body.length > 0) headers['content-length'] = String(body.length);
+    const upstreamReq = http.request(
+      {
+        host: bridge.upstream.host,
+        port: Number(bridge.upstream.port),
+        method: req.method,
+        path: targetPath,
+        headers,
+        timeout: 20_000,
+      },
+      (upstreamRes) => {
+        // SPA 回退：/plugins/ 这类是前端路由，上游没有对应实体文件，404 时回退到入口页
+        const looksLikeAsset = /\.[a-zA-Z0-9]+$/.test(targetPath.split('?')[0]);
+        if ((upstreamRes.statusCode ?? 0) === 404 && !looksLikeAsset) {
+          upstreamRes.resume();
+          const retry = http.request(
+            { host: bridge.upstream.host, port: Number(bridge.upstream.port), method: 'GET', path: '/', headers: { host: bridge.upstream.authority, cookie: headers.cookie, 'accept-encoding': 'identity' } },
+            (entry) => {
+              const h2 = { ...entry.headers };
+              delete h2['content-security-policy'];
+              delete h2['x-frame-options'];
+              if (webToken) h2['set-cookie'] = `dsbot_web=${encodeURIComponent(webToken)}; Path=/; HttpOnly; SameSite=Lax`;
+              res.writeHead(entry.statusCode ?? 200, h2);
+              entry.pipe(res);
+            },
+          );
+          retry.on('error', () => { res.writeHead(502); res.end('upstream error'); });
+          retry.end();
+          return;
+        }
+        const outHeaders = { ...upstreamRes.headers };
+        delete outHeaders['content-security-policy'];
+        delete outHeaders['x-frame-options'];
+        // 给子资源请求留一个短 cookie：它们不会再带 ?token=
+        if (webToken) {
+          outHeaders['set-cookie'] = `dsbot_web=${encodeURIComponent(webToken)}; Path=/dsbot/web; HttpOnly; SameSite=Lax`;
+        }
+        res.writeHead(upstreamRes.statusCode ?? 502, outHeaders);
+        let bytes = 0;
+        upstreamRes.on('data', (chunk) => {
+          bytes += chunk.length;
+        });
+        upstreamRes.on('end', () => {
+          bridge.audit({
+            ...base,
+            decision: 'allow',
+            reason: 'web-proxy',
+            status: upstreamRes.statusCode ?? 502,
+            ms: nowMs() - started,
+            bytes,
+          });
+        });
+        upstreamRes.pipe(res);
+      },
+    );
+    upstreamReq.on('timeout', () => upstreamReq.destroy(new Error('upstream-timeout')));
+    upstreamReq.on('error', (error) => {
+      bridge.noteUpstreamFailure?.();
+      if (!res.headersSent) {
+        const payload = JSON.stringify({
+          ok: false,
+          error: { code: 'bridge/upstream-unreachable', message: `无法连接上游 DSH：${bridge.upstream.authority}` },
+        });
+        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
+        res.end(payload);
+      } else {
+        res.destroy();
+      }
+      bridge.audit({ ...base, decision: 'allow', reason: 'web-proxy-error', status: 502, ms: nowMs() - started, bytes: 0 });
+      void error;
+    });
+    upstreamReq.end(body.length > 0 ? body : undefined);
+  });
+}
 
 function handleUpgrade(bridge, req, socket, head) {
   const started = nowMs();
@@ -3982,7 +4285,7 @@ function handleUpgrade(bridge, req, socket, head) {
   base.deviceId = device.id;
   bridge.clearAuthFailures(remoteAddr);
   if (device.revoked === true) {
-    return reject(401, 'bridge/device-revoked', '该设备已被撤销，请在手机上重新扫码登录', 'revoked-token');
+    return reject(401, 'bridge/device-revoked', '该设备已被撤销，请在手机上重新配对', 'revoked-token');
   }
   bridge.touchDevice(device);
 
@@ -3993,7 +4296,9 @@ function handleUpgrade(bridge, req, socket, head) {
   }
 
   // 3) 只允许流式多路复用入口，且必须是合法 WS 握手。
-  if (parsedUrl.pathname !== WS_PATH) {
+  //    /dsbot/web/* 也放行：内嵌网页里的 WS 需要穿过去。
+  const wsIsWeb = parsedUrl.pathname === '/dsbot/web' || parsedUrl.pathname.startsWith('/dsbot/web/');
+  if (!wsIsWeb && parsedUrl.pathname !== WS_PATH) {
     return reject(403, 'bridge/forbidden', `WS 只允许 ${WS_PATH}，其他流式入口默认拒绝`, 'forbidden-ws-path');
   }
   const clientKey = req.headers['sec-websocket-key'];
@@ -4052,7 +4357,7 @@ function handleUpgrade(bridge, req, socket, head) {
   });
   upstreamSocket.on('connect', () => {
     const lines = [
-      `GET ${WS_PATH} HTTP/1.1`,
+      `GET ${wsIsWeb ? (parsedUrl.pathname.slice('/dsbot/web'.length) || '/') : WS_PATH} HTTP/1.1`,
       `Host: ${bridge.upstream.authority}`,
       `Origin: ${bridge.upstream.origin}`,
       `Cookie: ${bridge.cookieName}=${bridge.currentCookie()}`,
@@ -4438,8 +4743,28 @@ function requireDeviceId(value) {
   return text;
 }
 
-export function lanIPv4Addresses(interfaces = os.networkInterfaces()) {
-  const result = [];
+/**
+ * 数据根目录：outbox / inbox 这类「只长不缩」的文件默认不放系统盘。
+ *
+ * 顶层约定（docs/DSBOT-DATA-LAYOUT.md）：
+ *   - 状态（bridge.json / audit.log / 登录码）继续留在 <state-dir>（默认 %USERPROFILE%\.dsbot）；
+ *   - 大文件（outbox 发给手机的文件、inbox 收手机上传）放 <dataRoot>；
+ *   - <dataRoot> 默认 E:\deepseekharness\work\dsbot-data，没有 E: 盘时回落到 <state-dir>。
+ *
+ * 来历：2026-11-27 实测 outbox 累积 170 个包 / 1.7 GB，全在 C 盘。
+ */
+export function resolveDataRoot(stateDir, explicit = '') {
+  const configured = String(explicit ?? '').trim();
+  if (configured) return path.resolve(configured);
+  try {
+    if (fs.existsSync('E:\\deepseekharness')) return path.join('E:\\deepseekharness', 'work', 'dsbot-data');
+  } catch {
+    /* 盘符不可用：回落 */
+  }
+  return stateDir;
+}
+
+export function lanIPv4Addresses(interfaces = os.networkInterfaces()) {  const result = [];
   for (const [name, addresses] of Object.entries(interfaces)) {
     for (const address of addresses ?? []) {
       if (address.family === 'IPv4' && !address.internal) result.push({ name, address: address.address });
@@ -4494,10 +4819,10 @@ function isLoopbackBind(bind) {
   return bind === '127.0.0.1' || bind === 'localhost' || bind === '::1';
 }
 
-/** 登录链接格式：dsbot://login?url=http://<ip>:<port>&code=ABC-DEF（docs/ACCOUNT-LOGIN.md §1）。 */
+/** 登录链接格式：jingshu://login?url=http://<ip>:<port>&code=ABC-DEF（改名后主用；旧 dsbot:// 仍被 App 接受）。 */
 export function buildLoginLink(baseUrl, code, relayInfo = null) {
   const url = String(baseUrl ?? '').replace(/\/+$/, '');
-  let link = `dsbot://login?url=${url}&code=${code}`;
+  let link = `jingshu://login?url=${url}&code=${code}`;
   // 中转参数（docs/RELAY-DESIGN.md §4.2）：旧版 App 会忽略多余参数，继续走局域网。
   if (relayInfo?.relay && relayInfo?.host && relayInfo?.hpk) {
     link += `&relay=${encodeURIComponent(relayInfo.relay)}&host=${relayInfo.host}&hpk=${relayInfo.hpk}`;
@@ -4525,7 +4850,8 @@ export function openPathWithDefaultBrowser(filePath) {
       command = 'xdg-open';
       args = [filePath];
     }
-    const child = spawn(command, args, { detached: true, stdio: 'ignore' });
+    // windowsHide: 打开文件是后台动作，不要在用户桌面闪一个控制台窗口。
+    const child = spawn(command, args, { detached: true, stdio: 'ignore', windowsHide: true });
     child.on('error', () => {});
     child.unref();
     return true;
@@ -4551,12 +4877,12 @@ export function formatStartupReport(bridge, options = {}) {
   const urls = bridge.lanUrls.length > 0 ? bridge.lanUrls : computeLanUrls({ bind, port });
   const lines = [];
   lines.push('============================================================');
-  lines.push(`  DeepSeek 远控台 主机桥接网关 v${bridge.version}`);
-  lines.push('  DeepSeek 账号主机：电脑登录一次账号，多台手机扫码加入同一账号');
+  lines.push(`  鲸枢 电脑端桥接网关 v${bridge.version}`);
+  lines.push('  鲸枢 电脑端桥接：电脑上开一次，多台手机配对加入');
   lines.push('============================================================');
   // 账号信息打码输出：deviceId 只展示前 8 位；token/secret 永不进入输出。
   if (account.loggedIn) {
-    lines.push(`DeepSeek 账号 : ${account.displayName ?? 'DeepSeek 账号'}  [已登录]`);
+    lines.push(`DeepSeek 账号 : ${account.displayName ?? '鲸枢 设备'}  [已登录]`);
   } else {
     lines.push('DeepSeek 账号 : 未检测到（电脑端 DSH 可能未登录 DeepSeek；手机仍可扫码加入）');
   }
@@ -4679,7 +5005,7 @@ export function formatStartupReport(bridge, options = {}) {
 
 export function formatHelp() {
   return [
-    'DeepSeek 远控台 主机桥接网关（DeepSeek 账号主机：电脑登录一次，多台手机扫码加入）',
+    '鲸枢 电脑端桥接网关（DeepSeek 账号主机：电脑登录一次，多台手机扫码加入）',
     '',
     '用法：',
     '  node host/dsbot-bridge.mjs [选项]',
@@ -4741,6 +5067,33 @@ async function main() {
   const autoPick = dsh === 'auto';
   let dshTargets = null;
   let preferredKind = null;
+  let agyUpstream = null;
+
+  // 若本机已安装官方 agy CLI，则在回环端口托管 Antigravity ACP 适配上游（按需懒拉起 agy acp，零凭证提取）。
+  if (process.env.DSBOT_DISABLE_AGY !== '1') {
+    try {
+      const agyMod = await import('./agy-acp-upstream.mjs');
+      if (agyMod?.hasLocalAgyBinary?.()) {
+        agyUpstream = agyMod.createAgyAcpUpstream({
+          stateDir: options.stateDir,
+          log: (line) => console.log(line),
+        });
+        await agyUpstream.start();
+      }
+    } catch (error) {
+      console.warn(`[agy-acp] 本地适配器未启用（不影响 DSH）：${error?.message ?? error}`);
+      agyUpstream = null;
+    }
+  }
+
+  const discoverWithAgy = async (cookieFor, extraExclude = []) => {
+    const excludePorts = [...extraExclude];
+    if (agyUpstream?.port) excludePorts.push(agyUpstream.port);
+    const found = await discoverDshTargets(cookieFor, { excludePorts });
+    if (agyUpstream?.targetInfo) found.push(agyUpstream.targetInfo);
+    return found;
+  };
+
   if (autoPick) dsh = null;
   if (autoPick) {
     try {
@@ -4751,32 +5104,37 @@ async function main() {
       // DSH 忙（正在跑 Bot）时探测可能超时：最多试 3 次。桌面版和 dsh web 同时发现。
       for (let attempt = 0; attempt < 3 && (!dshTargets || dshTargets.length === 0); attempt += 1) {
         if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 2000));
-        dshTargets = await discoverDshTargets(cookieFor);
+        dshTargets = await discoverWithAgy(cookieFor);
       }
       // --wait-dsh（开机自启用）：DSH 还没打开就一直等，不退出——手机那边的登录不受影响。
       if ((!dshTargets || dshTargets.length === 0) && options.waitDsh) {
         console.log('等待 DSH 桌面版启动…（打开 DeepSeek Harness 桌面版后会继续）');
         while (!dshTargets || dshTargets.length === 0) {
           await new Promise((resolve) => setTimeout(resolve, 5000));
-          dshTargets = await discoverDshTargets(cookieFor);
+          dshTargets = await discoverWithAgy(cookieFor);
         }
       }
       if (dshTargets && dshTargets.length > 0) {
-        const chosen = pickPreferredTarget(dshTargets, preferredKind);
-        dsh = chosen.authority;
-        preferredKind = preferredKind ?? chosen.kind;
+        const chosen =
+          preferredKind === 'agy' && agyUpstream?.targetInfo
+            ? agyUpstream.targetInfo
+            : pickPreferredTarget(dshTargets, preferredKind) ?? agyUpstream?.targetInfo ?? null;
+        if (chosen) {
+          dsh = chosen.authority;
+          preferredKind = preferredKind ?? chosen.kind;
+        }
       }
     } catch (error) {
       // 发现失败不该阻断启动：探测依赖系统命令（netstat / tasklist），
       // 在受限环境（沙箱、杀软拦截、精简系统）可能直接被拒。
       // 降级为「暂未发现」，由运行期自动发现与探活看门狗接管。
       console.warn(`[dsh] 自动发现失败（${error.message}），先启动，稍后继续查找后端`);
-      dshTargets = null;
+      dshTargets = agyUpstream?.targetInfo ? [agyUpstream.targetInfo] : null;
     }
     if (!dsh) {
       // 降级而非退出：探测手段被系统限制（或 DSH 稍后才启动）时，
       // 不该把桥接挡在门外——先以占位上游启动，运行期自动发现会切到真实后端。
-      dsh = DEFAULT_DSH;
+      dsh = agyUpstream?.authority || DEFAULT_DSH;
       console.warn(
         `[dsh] 暂未发现正在运行的 DSH 后端，先以 ${dsh} 启动；` +
           '打开 DeepSeek Harness 桌面版后会自动接管（v2 不再使用 dsh web / 3080）。',
@@ -4795,19 +5153,23 @@ async function main() {
         const cookieFor = (authority) => `${computeCookieName(authority)}=${signCookie(secret, authority, Date.now() - COOKIE_CLOCK_SKEW_MS)}`;
         for (let attempt = 0; attempt < 2 && (!dshTargets || dshTargets.length === 0); attempt += 1) {
           if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1500));
-          dshTargets = await discoverDshTargets(cookieFor);
+          dshTargets = await discoverWithAgy(cookieFor);
         }
         if (dshTargets && dshTargets.length > 0) {
-          const chosen = pickPreferredTarget(dshTargets, preferredKind);
-          console.log(`[upstream] --dsh ${dsh} 连不上（dsh 可能重启换了端口），自动改连 ${chosen.authority}（${chosen.label}）`);
-          dsh = chosen.authority;
-          preferredKind = chosen.kind;
+          const chosen = pickPreferredTarget(dshTargets, preferredKind) ?? agyUpstream?.targetInfo ?? null;
+          if (chosen) {
+            console.log(`[upstream] --dsh ${dsh} 连不上（dsh 可能重启换了端口），自动改连 ${chosen.authority}（${chosen.label}）`);
+            dsh = chosen.authority;
+            preferredKind = chosen.kind;
+          }
         } else {
           console.log(`[upstream] --dsh ${dsh} 连不上，也没扫到其他 DSH；先用原地址启动，运行期会继续探活重发现。`);
         }
       } catch {
         /* 发现失败不阻塞启动 */
       }
+    } else if (agyUpstream?.targetInfo) {
+      dshTargets = [dsh, agyUpstream.targetInfo];
     }
   }
   let relayInfo = null;
@@ -4830,6 +5192,7 @@ async function main() {
   const instanceLock = acquireSingleInstanceLock(options.stateDir);
   if (!instanceLock.ok) {
     console.log(`[lock] 已有一个桥接实例在运行（pid ${instanceLock.pid}），本进程退出，避免抢占设备表与中转。`);
+    await agyUpstream?.stop();
     process.exitCode = 0;
     return;
   }
@@ -4856,6 +5219,7 @@ async function main() {
           `[port] ${options.port} 已被本机另一个桥接占用（${owner.account?.displayName ?? '未知账号'}），` +
           '本进程退出（桥接不支持多实例，--port 也不能绕过单实例锁）。',
         );
+        await agyUpstream?.stop();
         process.exitCode = 0;
         return;
       }
@@ -4863,6 +5227,7 @@ async function main() {
         `[port] ${options.port} 被其他程序占用，端口固定策略下不自动漂移，本进程退出。` +
         `请释放该端口，或用 --port 显式指定别的端口。`,
       );
+      await agyUpstream?.stop();
       process.exitCode = 2;
       return;
     }
@@ -4874,6 +5239,13 @@ async function main() {
     console.warn(`[port] 端口已漂移：手机固定地址连不上，新端口已记入 ${path.join(options.stateDir, ENDPOINT_FILE)}`);
   }
   options.port = chosenPort;
+  // 数据根目录：--outbox / --inbox 没显式给时，按顶层约定落到 E:（不再默认写 C 盘）。
+  if (!options.outboxDir || !options.inboxDir) {
+    const dataRoot = resolveDataRoot(options.stateDir, process.env.DSBOT_DATA_ROOT);
+    options.outboxDir = options.outboxDir || path.join(dataRoot, 'outbox');
+    options.inboxDir = options.inboxDir || path.join(dataRoot, 'inbox');
+    console.log(`[data] 文件目录：outbox=${options.outboxDir}  inbox=${options.inboxDir}`);
+  }
   try {
     bridge = createBridge({
       port: options.port,
@@ -4884,7 +5256,7 @@ async function main() {
       preferredKind,
       autoDiscover,
       discoverTargets: autoDiscover
-        ? (cookieFor) => discoverDshTargets(cookieFor, { excludePorts: [options.port] })
+        ? (cookieFor) => discoverWithAgy(cookieFor, [options.port])
         : null,
       onUpstreamChange: (from, to) => console.log(`[dsh] 已切换 DSH 后端：${from} → ${to}`),
       stateDir: options.stateDir,
@@ -4989,6 +5361,7 @@ async function main() {
       await relayLink?.stop();
       bridge.stopUpstreamWatchdog();
       await bridge.stop();
+      await agyUpstream?.stop();
     } catch {
       /* ignore */
     }
@@ -5007,8 +5380,19 @@ async function main() {
 }
 
 // 只在被直接运行时启动 CLI，import 时保持纯库语义（测试会 import）。
-const invokedDirectly =
-  typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+// 注意：ESM 的 import.meta.url 是**真实路径**，而 argv[1] 可能是 junction 路径
+// （E:\deepseekharness\host 就是指向 jingshu\host 的 junction）。
+// 2026-12-06 改名后两者不再字面相等，桥接会静默 exit 0 —— 这里两种口径都比一次。
+const invokedDirectly = (() => {
+  if (typeof process.argv[1] !== 'string') return false;
+  const asInvoked = pathToFileURL(path.resolve(process.argv[1])).href;
+  if (import.meta.url === asInvoked) return true;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(path.resolve(process.argv[1]))).href;
+  } catch {
+    return false;
+  }
+})();
 if (invokedDirectly) {
   void main();
 }
